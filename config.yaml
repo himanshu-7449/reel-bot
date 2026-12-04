@@ -1,0 +1,10 @@
+# ---- EDIT THESE ----
+niche: "beginner home cooking"        # your topic
+audience: "busy college students"     # who you're talking to
+tone: "friendly, punchy, no fluff"
+language: "en"
+voice: "en-US-AriaNeural"             # any edge-tts voice (run: edge-tts --list-voices)
+scenes: 5                             # ~5 short lines = about 20-30 second reel
+gemini_model: "gemini-2.0-flash"      # free tier model, change if Google renames it
+auto_post: true                       # false = only render the video (you post by hand)
+hashtags_count: 6
