@@ -4,9 +4,8 @@ Usage:  python main.py render   |   python main.py post   |   python main.py all
 import asyncio, json, os, sys, time, textwrap, random, pathlib
 import requests, yaml, edge_tts
 from PIL import Image, ImageDraw, ImageFont
-from moviepy.editor import (VideoFileClip, AudioFileClip, ImageClip,
+from moviepy.editor import (AudioFileClip, ImageClip,
                             CompositeVideoClip, concatenate_videoclips, concatenate_audioclips)
-from moviepy.video.fx.all import loop
 
 ROOT = pathlib.Path(__file__).parent
 OUT = ROOT / "out"; TMP = ROOT / "tmp"
@@ -32,7 +31,8 @@ Return ONLY JSON with keys:
  "hashtags": list of {CFG['hashtags_count']} hashtags without the # sign,
  "scenes": list of exactly {CFG['scenes']} objects with
     "line": one spoken sentence (max 15 words; first one is a strong hook),
-    "search": 1-2 word English stock-footage search term matching the line."""
+    "image_prompt": a vivid English prompt for an AI image matching the line. Cinematic, moody, dark, mysterious,
+       dramatic lighting, vertical composition. No text, no logos, no real or famous people, no faces in close-up."""
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
            f"{CFG['gemini_model']}:generateContent?key={os.environ['GEMINI_API_KEY']}")
     r = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}],
@@ -46,23 +46,40 @@ def make_voice(text, path):
     asyncio.run(edge_tts.Communicate(text, CFG["voice"]).save(str(path)))
 
 
-# ---------- 3. footage (Pexels free API) ----------
-def get_footage(query, path):
-    r = requests.get("https://api.pexels.com/videos/search",
-                     headers={"Authorization": os.environ["PEXELS_API_KEY"]},
-                     params={"query": query, "orientation": "portrait", "per_page": 8}, timeout=30)
-    r.raise_for_status()
-    vids = r.json().get("videos", [])
-    if not vids:
-        raise RuntimeError(f"No footage for '{query}'")
-    files = random.choice(vids)["video_files"]
-    files = [f for f in files if f.get("width") and f["width"] <= 1080] or files
-    best = max(files, key=lambda f: f["height"])
-    with requests.get(best["link"], stream=True, timeout=120) as d:
-        d.raise_for_status()
-        with open(path, "wb") as fh:
-            for chunk in d.iter_content(1 << 20):
-                fh.write(chunk)
+# ---------- 3. visuals (Pollinations AI images: free, no key) ----------
+def get_image(prompt, path, seed):
+    from urllib.parse import quote
+    full = prompt + ", cinematic, dramatic lighting, ultra detailed, 35mm film look, no text"
+    url = (f"https://image.pollinations.ai/prompt/{quote(full)}"
+           f"?width=768&height=1344&model=flux&nologo=true&seed={seed}")
+    for attempt in range(4):
+        try:
+            r = requests.get(url, timeout=120, headers={"User-Agent": "reel-bot/1.0"})
+            if r.status_code == 200 and r.headers.get("content-type", "").startswith("image"):
+                open(path, "wb").write(r.content)
+                return True
+            print("image attempt", attempt + 1, "status", r.status_code)
+        except requests.RequestException as e:
+            print("image attempt", attempt + 1, "error", e)
+        time.sleep(20)  # free tier allows ~1 request per 15 seconds
+    return False
+
+
+def cover_image(src, dst):
+    """Make a 1080x1920 picture; falls back to a dark gradient if the image failed."""
+    if src and pathlib.Path(src).exists():
+        im = Image.open(src).convert("RGB")
+        scale = max(W / im.width, H / im.height)
+        im = im.resize((int(im.width * scale) + 1, int(im.height * scale) + 1))
+        l, t = (im.width - W) // 2, (im.height - H) // 2
+        im.crop((l, t, l + W, t + H)).save(dst)
+    else:
+        im = Image.new("RGB", (W, H))
+        d = ImageDraw.Draw(im)
+        for y in range(H):
+            c = int(10 + 30 * y / H)
+            d.line([(0, y), (W, y)], fill=(c, c, c + 15))
+        im.save(dst)
 
 
 # ---------- 4. captions burned in (Pillow, no ImageMagick) ----------
@@ -84,16 +101,15 @@ def caption_png(text, path):
 
 
 # ---------- 5. assemble ----------
-def scene_clip(video_path, audio_path, text, i):
+def scene_clip(img_path, audio_path, text, i):
     audio = AudioFileClip(str(audio_path))
     dur = audio.duration + 0.35
-    v = VideoFileClip(str(video_path)).without_audio()
-    v = v.resize(max(W / v.w, H / v.h))
-    v = v.crop(x_center=v.w / 2, y_center=v.h / 2, width=W, height=H)
-    v = loop(v, duration=dur) if v.duration < dur else v.subclip(0, dur)
+    base = TMP / f"cover{i}.png"; cover_image(img_path, base)
+    pic = (ImageClip(str(base)).set_duration(dur)
+           .resize(lambda t: 1 + 0.08 * t / dur).set_position("center"))
     png = TMP / f"cap{i}.png"; caption_png(text, png)
     cap = ImageClip(str(png)).set_duration(dur)
-    return CompositeVideoClip([v, cap]).set_audio(audio), audio
+    return CompositeVideoClip([pic, cap], size=(W, H)).set_audio(audio), audio
 
 
 def render():
@@ -101,10 +117,11 @@ def render():
     print("Idea:", data["title"])
     clips, audios = [], []
     for i, s in enumerate(data["scenes"]):
-        ap, vp = TMP / f"a{i}.mp3", TMP / f"v{i}.mp4"
+        ap, ip = TMP / f"a{i}.mp3", TMP / f"img{i}.jpg"
         make_voice(s["line"], ap)
-        get_footage(s["search"], vp)
-        c, a = scene_clip(vp, ap, s["line"], i)
+        ok = get_image(s.get("image_prompt") or s["line"], ip, seed=random.randint(1, 99999))
+        c, a = scene_clip(ip if ok else None, ap, s["line"], i)
+        time.sleep(16)
         clips.append(c); audios.append(a)
     final = concatenate_videoclips(clips, method="compose")
     name = time.strftime("%Y%m%d-%H%M%S")
@@ -130,13 +147,14 @@ def post():
     repo, branch = os.environ["GITHUB_REPOSITORY"], os.environ.get("GITHUB_REF_NAME", "main")
     video_url = f"https://raw.githubusercontent.com/{repo}/{branch}/out/{m['file']}"
     uid, tok = os.environ["IG_USER_ID"], os.environ["IG_ACCESS_TOKEN"]
-    base = f"https://graph.facebook.com/v21.0/{uid}"
+    host = os.environ.get("IG_HOST", "https://graph.facebook.com") + "/v25.0"
+    base = f"{host}/{uid}"
     time.sleep(20)  # let the raw file become available
     r = requests.post(f"{base}/media", data={"media_type": "REELS", "video_url": video_url,
                       "caption": m["caption"], "access_token": tok}, timeout=60)
     r.raise_for_status(); cid = r.json()["id"]
     for _ in range(40):  # wait for Instagram to process (up to ~6 min)
-        st = requests.get(f"https://graph.facebook.com/v21.0/{cid}",
+        st = requests.get(f"{host}/{cid}",
                           params={"fields": "status_code,status", "access_token": tok}, timeout=30).json()
         print("Status:", st)
         if st.get("status_code") == "FINISHED": break
