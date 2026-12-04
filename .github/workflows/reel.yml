@@ -1,0 +1,38 @@
+name: Daily Reel
+on:
+  schedule:
+    - cron: "30 12 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  reel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+      - run: pip install -r requirements.txt
+      - name: Render video
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+        run: python main.py render
+      - name: Commit video (Instagram needs a public URL)
+        run: |
+          mkdir -p out
+          git config user.name "reel-bot"; git config user.email "bot@users.noreply.github.com"
+          git add -A out history.json
+          git commit -m "new reel" || echo "nothing to commit"
+          git push
+      - name: Post to Instagram
+        env:
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+        run: python main.py post
+      - name: Save posted flag
+        run: |
+          git add history.json
+          git commit -m "mark posted" || echo "no change"
+          git push
